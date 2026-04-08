@@ -1,0 +1,8 @@
+node_modules
+.codex
+run.sh
+debug-html
+.tmp
+*.txt
+code.md
+parse_code.py

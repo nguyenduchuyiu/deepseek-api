@@ -46,7 +46,18 @@ function cloneUserDataDir(sourceDir) {
     recursive: true,
     filter: (source) => {
       const base = path.basename(source);
-      return !["SingletonCookie", "SingletonLock", "SingletonSocket", "LOCK", "lockfile"].includes(base);
+      const ignoreList = [
+        "SingletonCookie",
+        "SingletonLock",
+        "SingletonSocket",
+        "LOCK",
+        "lockfile",
+        "Cache",
+        "Code Cache",
+        "GPUCache",
+        "Service Worker"
+      ];
+      return !ignoreList.includes(base);
     }
   });
   return tempRoot;
@@ -106,7 +117,53 @@ async function maybeSelectMode(page, mode) {
   return clicked;
 }
 
+async function isComposerReady(page) {
+  return page.evaluate(() => {
+    const hasStopButton = !!document.querySelector(
+      "button[aria-label*='Stop'], button[aria-label*='stop'], [aria-label*='Stop Generating']"
+    );
+    const hasBusyState = !!document.querySelector(
+      "[aria-busy='true'], [data-loading='true'], .ds-loading, .loading"
+    );
+    const input = document.querySelector("textarea, div[contenteditable='true']");
+    return !hasStopButton && !hasBusyState && !!input;
+  });
+}
+
+async function waitForPromptVisible(page, prompt, timeoutMs = 15000) {
+  const normalizedPrompt = normalizeMessageText(prompt);
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const messages = await extractMessages(page);
+    const seen = messages.some(
+      (message) => message.role === "user" && normalizeMessageText(message.text) === normalizedPrompt
+    );
+    if (seen) {
+      return true;
+    }
+    await page.waitForTimeout(300);
+  }
+  return false;
+}
+
 async function sendPrompt(page, prompt) {
+  const ready = await page
+    .waitForFunction(() => {
+      const hasStopButton = !!document.querySelector(
+        "button[aria-label*='Stop'], button[aria-label*='stop'], [aria-label*='Stop Generating']"
+      );
+      const hasBusyState = !!document.querySelector(
+        "[aria-busy='true'], [data-loading='true'], .ds-loading, .loading"
+      );
+      const input = document.querySelector("textarea, div[contenteditable='true']");
+      return !hasStopButton && !hasBusyState && !!input;
+    }, { timeout: 60000 })
+    .then(() => true)
+    .catch(() => false);
+  if (!ready) {
+    return false;
+  }
+
   const input = page.locator("textarea, div[contenteditable='true']").first();
   await input.waitFor({ timeout: 15000 });
   await input.click({ timeout: 5000 });
@@ -133,12 +190,33 @@ async function sendPrompt(page, prompt) {
     const button = page.locator(selector).first();
     if (await button.count()) {
       await button.click({ timeout: 5000 });
-      return true;
+      if (await waitForPromptVisible(page, prompt, 10000)) {
+        return true;
+      }
+      break;
     }
   }
 
-  await input.press("Enter");
-  return true;
+  await input.press("Enter").catch(() => {});
+  if (await waitForPromptVisible(page, prompt, 10000)) {
+    return true;
+  }
+
+  if (!(await isComposerReady(page))) {
+    return false;
+  }
+
+  for (const selector of sendSelectors) {
+    const button = page.locator(selector).first();
+    if (await button.count()) {
+      await button.click({ timeout: 5000 }).catch(() => {});
+      if (await waitForPromptVisible(page, prompt, 10000)) {
+        return true;
+      }
+    }
+  }
+
+  return false;
 }
 
 async function extractMessages(page) {
@@ -217,11 +295,12 @@ async function waitForTurnCompletion(page, prompt, previousMessages, timeoutMs, 
   const deadline = Date.now() + timeoutMs;
   const previousSignatures = new Set(previousMessages.map(getMessageSignature));
   const normalizedPrompt = normalizeMessageText(prompt);
-  const pollIntervalMs = 1000;
+  const pollIntervalMs = 500;
+  const stableWindowMs = Math.max(8000, Math.min(turnDelayMs, 15000));
   const retryCount = 3;
   const retryDelayMs = Math.max(1000, Math.min(turnDelayMs, 3000));
   let lastCandidate = null;
-  let stableCandidateCount = 0;
+  let lastCandidateChangedAt = 0;
 
   const inspect = async () => {
     const messages = await extractMessages(page);
@@ -232,30 +311,57 @@ async function waitForTurnCompletion(page, prompt, previousMessages, timeoutMs, 
     return { messages, promptSeen, response };
   };
 
-  while (Date.now() < deadline) {
+  const isGenerating = async () => {
+    return page.evaluate(() => {
+      const hasStopButton = !!document.querySelector(
+        "button[aria-label*='Stop'], button[aria-label*='stop'], [aria-label*='Stop Generating']"
+      );
+      const hasBusyState = !!document.querySelector(
+        "[aria-busy='true'], [data-loading='true'], .ds-loading, .loading"
+      );
+      const hasDisabledSubmit = !!document.querySelector(
+        "button[type='submit'][disabled], button[type='submit'][aria-disabled='true']"
+      );
+      const hasVisibleSubmit = !!document.querySelector("button[type='submit']");
+      return hasStopButton || hasBusyState || (hasVisibleSubmit && hasDisabledSubmit);
+    });
+  };
+
+  let started = false;
+  while (Date.now() < deadline && !started) {
     const snapshot = await inspect();
-    if (snapshot.promptSeen && snapshot.response) {
+    const generating = await isGenerating();
+    if (generating || snapshot.response) {
+      started = true;
+      break;
+    }
+    await page.waitForTimeout(500);
+  }
+
+  while (Date.now() < deadline) {
+    const generating = await isGenerating();
+    const snapshot = await inspect();
+    if (snapshot.response) {
       if (snapshot.response === lastCandidate) {
-        stableCandidateCount += 1;
+        const stableDurationMs = Date.now() - lastCandidateChangedAt;
+        const composerReady = await isComposerReady(page);
+        if (!generating && composerReady && stableDurationMs >= stableWindowMs) {
+          return {
+            completed: true,
+            promptSeen: snapshot.promptSeen,
+            response: snapshot.response,
+            messages: snapshot.messages,
+            status: "completed"
+          };
+        }
       } else {
         lastCandidate = snapshot.response;
-        stableCandidateCount = 1;
-      }
-
-      if (stableCandidateCount >= 2) {
-        return {
-          completed: true,
-          promptSeen: true,
-          response: snapshot.response,
-          messages: snapshot.messages,
-          status: "completed"
-        };
+        lastCandidateChangedAt = Date.now();
       }
     } else {
       lastCandidate = null;
-      stableCandidateCount = 0;
+      lastCandidateChangedAt = 0;
     }
-
     await page.waitForTimeout(pollIntervalMs);
   }
 
@@ -354,6 +460,7 @@ export class DeepSeekSession {
       const messagesBeforePrompt = await extractMessages(this.page);
       const promptSent = await sendPrompt(this.page, prompt);
       if (!promptSent) {
+        await writeDebugArtifacts(this.page, overrides.debugDir ?? this.options.debugDir, `turn-${index + 1}-send-failed`);
         turns.push({ prompt, promptSent: false, response: null });
         continue;
       }
@@ -365,7 +472,7 @@ export class DeepSeekSession {
         this.page,
         prompt,
         messagesBeforePrompt,
-        Math.min(timeoutMs, 15000),
+        timeoutMs,
         turnDelayMs
       );
       await writeDebugArtifacts(this.page, overrides.debugDir ?? this.options.debugDir, `turn-${index + 1}`);

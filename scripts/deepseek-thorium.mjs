@@ -92,13 +92,18 @@ function cloneUserDataDir(sourceDir) {
     recursive: true,
     filter: (source) => {
       const base = path.basename(source);
-      return ![
+      const ignoreList = [
         "SingletonCookie",
         "SingletonLock",
         "SingletonSocket",
         "LOCK",
-        "lockfile"
-      ].includes(base);
+        "lockfile",
+        "Cache",
+        "Code Cache",
+        "GPUCache",
+        "Service Worker"
+      ];
+      return !ignoreList.includes(base);
     }
   });
   return tempRoot;
@@ -302,6 +307,21 @@ async function sendPrompt(page, prompt) {
     return false;
   }
 
+  await page
+    .waitForFunction(() => {
+      const hasStopButton = !!document.querySelector(
+        "button[aria-label*='Stop'], button[aria-label*='stop'], [aria-label*='Stop Generating']"
+      );
+      const hasDisabledSubmit = !!document.querySelector(
+        "button[type='submit'][disabled], button[type='submit'][aria-disabled='true']"
+      );
+      const send = document.querySelector(
+        "button[type='submit'], button[aria-label*='Send'], button[aria-label*='send']"
+      );
+      return !hasStopButton && !hasDisabledSubmit && !!send;
+    }, { timeout: 30000 })
+    .catch(() => {});
+
   const input = page.locator("textarea, div[contenteditable='true']").first();
   await input.waitFor({ timeout: 15000 });
   await input.click({ timeout: 5000 });
@@ -340,11 +360,12 @@ async function waitForTurnCompletion(page, prompt, previousMessages, timeoutMs, 
   const deadline = Date.now() + timeoutMs;
   const previousSignatures = new Set(previousMessages.map(getMessageSignature));
   const normalizedPrompt = normalizeMessageText(prompt);
-  const pollIntervalMs = 1000;
+  const pollIntervalMs = 300;
+  const stableWindowMs = 5000;
   const retryCount = 3;
   const retryDelayMs = Math.max(1000, Math.min(turnDelayMs, 3000));
   let lastCandidate = null;
-  let stableCandidateCount = 0;
+  let lastCandidateChangedAt = 0;
 
   const inspect = async () => {
     const messages = await extractMessages(page);
@@ -359,24 +380,23 @@ async function waitForTurnCompletion(page, prompt, previousMessages, timeoutMs, 
     const snapshot = await inspect();
     if (snapshot.promptSeen && snapshot.response) {
       if (snapshot.response === lastCandidate) {
-        stableCandidateCount += 1;
+        const stableDurationMs = Date.now() - lastCandidateChangedAt;
+        if (stableDurationMs >= stableWindowMs) {
+          return {
+            completed: true,
+            promptSeen: true,
+            response: snapshot.response,
+            messages: snapshot.messages,
+            status: "completed"
+          };
+        }
       } else {
         lastCandidate = snapshot.response;
-        stableCandidateCount = 1;
-      }
-
-      if (stableCandidateCount >= 2) {
-        return {
-          completed: true,
-          promptSeen: true,
-          response: snapshot.response,
-          messages: snapshot.messages,
-          status: "completed"
-        };
+        lastCandidateChangedAt = Date.now();
       }
     } else {
       lastCandidate = null;
-      stableCandidateCount = 0;
+      lastCandidateChangedAt = 0;
     }
 
     await page.waitForTimeout(pollIntervalMs);
@@ -426,7 +446,7 @@ async function runTurns(page, prompts, timeoutMs, turnDelayMs, debugDir) {
       page,
       prompt,
       messagesBeforePrompt,
-      Math.min(timeoutMs, 15000),
+      timeoutMs,
       turnDelayMs
     );
     await writeDebugArtifacts(page, debugDir, `turn-${index + 1}`);

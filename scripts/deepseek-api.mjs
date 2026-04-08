@@ -140,3 +140,28 @@ const server = createServer(async (req, res) => {
 server.listen(DEFAULT_PORT, "127.0.0.1", () => {
   console.log(`DeepSeek API listening on http://127.0.0.1:${DEFAULT_PORT}`);
 });
+
+let shuttingDown = false;
+async function shutdown(signal) {
+  if (shuttingDown) {
+    return;
+  }
+  shuttingDown = true;
+  console.log(`Shutting down (${signal})...`);
+  try {
+    await enqueue(async () => {
+      if (session) {
+        await session.close();
+      }
+      session = null;
+      sessionKey = "";
+    });
+  } finally {
+    server.close(() => {
+      process.exit(0);
+    });
+  }
+}
+
+process.on("SIGINT", () => void shutdown("SIGINT"));
+process.on("SIGTERM", () => void shutdown("SIGTERM"));
