@@ -1,0 +1,12 @@
+{
+  "name": "betazero-browser-automation",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "deepseek": "node scripts/deepseek-thorium.mjs",
+    "deepseek-api": "node scripts/deepseek-api.mjs"
+  },
+  "dependencies": {
+    "playwright-core": "^1.52.0"
+  }
+}
